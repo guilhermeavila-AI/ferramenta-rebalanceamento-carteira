@@ -4,13 +4,22 @@
 # (compra, venda, aporte e retirada de caixa) e baixar / carregar a carteira em CSV.
 # A página tem um menu no topo com cinco páginas: Visão geral, Visão por ativo, Registrar movimentações,
 # Preços e Minha carteira. A Visão geral tem botões que levam às outras páginas.
+# Camada de IA: a página Assistente (chat com funções: ver o painel, variação de preços e simular operações;
+# a conversa com a IA está em assistente.py e as funções que ela pode pedir estão aqui, em montar_ferramentas).
 
-from datetime import date  # para saber a data de hoje
+from datetime import date, timedelta  # para saber a data de hoje e voltar alguns dias no tempo
 from pathlib import Path  # ajuda a encontrar os arquivos na mesma pasta do app
 
 import pandas as pd  # biblioteca para trabalhar com tabelas
 import streamlit as st  # biblioteca que transforma este script em uma página web
 import yfinance as yf  # biblioteca que busca preços no Yahoo Finance
+
+# O assistente de IA fica em outro arquivo (assistente.py). Se esse arquivo faltar ou tiver erro,
+# só a página Assistente é afetada: o resto do app continua funcionando.
+try:
+    import assistente
+except Exception:
+    assistente = None
 
 # Pasta onde este arquivo (app.py) está guardado.
 PASTA = Path(__file__).parent
@@ -24,7 +33,7 @@ NOMES_CARTEIRA = {"ativo": "Ativo", "codigo_yahoo": "Código no Yahoo", "classe"
                   "quantidade": "Quantidade", "moeda": "Moeda", "meta_na_classe_pct": "Meta dentro da classe (%)"}
 
 # As páginas do menu, na ordem em que aparecem.
-PAGINAS = ["Visão geral", "Visão por ativo", "Registrar movimentações", "Preços", "Minha carteira"]
+PAGINAS = ["Visão geral", "Visão por ativo", "Registrar movimentações", "Preços", "Minha carteira", "Assistente"]
 
 # Código do dólar no Yahoo: quantos reais vale 1 dólar.
 CODIGO_DOLAR = "BRL=X"
@@ -221,6 +230,22 @@ def buscar_preco(codigo):
         return float(historico["Close"].iloc[-1]), historico.index[-1].date()
     except Exception:
         return None, None  # qualquer erro vira "sem preço"; o app oferece o plano B manual
+
+
+@st.cache_data(ttl=900, show_spinner=False)  # guarda a resposta por 15 min, como os preços
+def buscar_variacao(codigo, dias):
+    """Busca no Yahoo o preço do primeiro e do último dia disponíveis nos últimos 'dias' dias.
+    Devolve (preço_inicial, data_inicial, preço_final, data_final), ou None se falhar."""
+    try:
+        inicio = date.today() - timedelta(days=int(dias))
+        historico = yf.Ticker(codigo).history(start=inicio.isoformat())
+        historico = historico.dropna(subset=["Close"])
+        if len(historico) < 2:
+            return None
+        return (float(historico["Close"].iloc[0]), historico.index[0].date(),
+                float(historico["Close"].iloc[-1]), historico.index[-1].date())
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -549,6 +574,122 @@ def mostrar_movimentacoes():
 
 
 # ---------------------------------------------------------------------------
+# Funções que o assistente de IA pode pedir (somente leitura: nenhuma altera a carteira de verdade)
+# ---------------------------------------------------------------------------
+def montar_ferramentas():
+    """Devolve as funções que a IA pode pedir. Cada uma recebe pedidos simples e devolve números prontos,
+    calculados aqui pelo código (a IA só lê e explica). Elas usam a carteira e os preços da tela."""
+
+    def achar_ativo(texto):
+        """Acha o ativo da carteira pelo nome completo ou só pelo código (ex.: PETR4).
+        Devolve (nome, None) ou (None, mensagem_de_erro)."""
+        busca = str(texto or "").strip().lower()
+        nomes = [a for a in carteira["ativo"] if a != "Caixa"]
+        for nome in nomes:
+            if nome.lower() == busca:
+                return nome, None
+        achados = [n for n in nomes if n.lower().split(" - ")[0].strip() == busca]
+        if not achados and busca:
+            achados = [n for n in nomes if busca in n.lower()]
+        if len(achados) == 1:
+            return achados[0], None
+        if not achados:
+            return None, f"Ativo '{texto}' não encontrado. Ativos da carteira: {', '.join(nomes)}."
+        return None, f"'{texto}' combina com mais de um ativo: {', '.join(achados)}."
+
+    def ver_painel():
+        """O painel inteiro: patrimônio, dólar, tabela por classe e tabela por ativo."""
+        classes = por_classe.copy()
+        ativos = por_ativo.copy()
+        for coluna in ["valor_rs", "pct_atual", "meta_rs", "diferenca_rs"]:
+            classes[coluna] = classes[coluna].round(2)
+        for coluna in ["valor_rs", "pct_atual", "meta_pct_total", "meta_rs", "diferenca_rs"]:
+            ativos[coluna] = ativos[coluna].round(2)
+        ativos["preco"] = ativos["preco"].round(4)
+        ativos["quantidade"] = ativos["quantidade"].round(6)
+        return {"patrimonio_rs": round(float(patrimonio), 2), "dolar_rs": round(float(dolar), 4),
+                "por_classe": classes.to_dict("records"), "por_ativo": ativos.to_dict("records")}
+
+    def variacao_de_precos(dias, ativos=None):
+        """Quanto cada preço subiu ou caiu nos últimos 'dias' dias (Yahoo), do pior para o melhor."""
+        try:
+            dias = int(dias)
+        except (TypeError, ValueError):
+            return {"erro": "'dias' precisa ser um número inteiro."}
+        if not 1 <= dias <= 365:
+            return {"erro": "'dias' precisa estar entre 1 e 365."}
+        if ativos:
+            nomes = []
+            for item in ativos:
+                nome, erro = achar_ativo(item)
+                if erro:
+                    return {"erro": erro}
+                nomes.append(nome)
+        else:
+            nomes = [a for a in carteira["ativo"] if a != "Caixa"]
+        linhas, sem_dados = [], []
+        for nome in nomes:
+            codigo = str(carteira.loc[carteira["ativo"] == nome, "codigo_yahoo"].iloc[0])
+            resultado = buscar_variacao(codigo, dias)
+            if resultado is None:
+                sem_dados.append(nome)
+                continue
+            inicial, data_inicial, final, data_final = resultado
+            painel = por_ativo[por_ativo["ativo"] == nome].iloc[0]
+            linhas.append({"ativo": nome, "preco_inicial": round(inicial, 2), "data_inicial": str(data_inicial),
+                           "preco_final": round(final, 2), "data_final": str(data_final),
+                           "variacao_pct": round((final / inicial - 1) * 100, 2),
+                           "situacao_vs_meta": painel["situacao"], "diferenca_rs": round(float(painel["diferenca_rs"]), 2)})
+        linhas.sort(key=lambda linha: linha["variacao_pct"])
+        return {"dias": dias, "precos_na_moeda_de_cada_ativo": True,
+                "variacoes_da_menor_para_a_maior": linhas, "sem_dados_no_yahoo": sem_dados}
+
+    def simular_operacao(ativo, operacao, modo, numero):
+        """Compra ou venda numa CÓPIA da carteira (nada é salvo), com as mesmas regras do formulário."""
+        nome, erro = achar_ativo(ativo)
+        if erro:
+            return {"erro": erro}
+        if operacao not in ("Compra", "Venda"):
+            return {"erro": "'operacao' precisa ser Compra ou Venda."}
+        if modo not in ("quantidade", "valor_rs"):
+            return {"erro": "'modo' precisa ser quantidade ou valor_rs."}
+        valor_lido = ler_numero(numero) if isinstance(numero, str) else float(numero)
+        if valor_lido is None or valor_lido <= 0:
+            return {"erro": "'numero' precisa ser um número maior que zero."}
+        linha_preco = tabela_precos[tabela_precos["ativo"] == nome].iloc[0]
+        if linha_preco["fonte"] == "FALTANDO":
+            return {"erro": f"Sem preço para {nome}."}
+
+        copia = carteira.copy()  # a simulação mexe só nesta cópia
+        modo_app = "Quantidade" if modo == "quantidade" else "Valor (R$)"
+        erro_negociacao, detalhes = registrar_negociacao(copia, nome, operacao, modo_app, valor_lido,
+                                                         linha_preco["preco"], dolar)
+        if erro_negociacao:
+            return {"erro": erro_negociacao, "salvo": False}
+        novo_ativo, nova_classe, novo_patrimonio = calcular(copia, metas, tabela_precos, dolar)
+
+        classe = por_ativo.loc[por_ativo["ativo"] == nome, "classe"].iloc[0]
+
+        def foto(tabela_ativo, tabela_classe, patrimonio_total, tabela_carteira):
+            """Os números que importam, de um dos dois lados (antes ou depois)."""
+            a = tabela_ativo[tabela_ativo["ativo"] == nome].iloc[0]
+            c = tabela_classe[tabela_classe["classe"] == classe].iloc[0]
+            caixa = float(tabela_carteira.loc[tabela_carteira["ativo"] == "Caixa", "quantidade"].iloc[0])
+            return {"ativo_quantidade": round(float(a["quantidade"]), 6), "ativo_valor_rs": round(float(a["valor_rs"]), 2),
+                    "ativo_diferenca_rs": round(float(a["diferenca_rs"]), 2), "ativo_situacao": situacao(a["diferenca_rs"]),
+                    "classe": classe, "classe_valor_rs": round(float(c["valor_rs"]), 2),
+                    "classe_diferenca_rs": round(float(c["diferenca_rs"]), 2), "classe_situacao": situacao(c["diferenca_rs"]),
+                    "caixa_rs": round(caixa, 2), "patrimonio_rs": round(float(patrimonio_total), 2)}
+
+        return {"simulacao": True, "salvo": False, "operacao": operacao, "ativo": nome,
+                "quantidade": detalhes["quantidade"], "preco": detalhes["preco"], "valor_rs": detalhes["valor_rs"],
+                "antes": foto(por_ativo, por_classe, patrimonio, carteira),
+                "depois": foto(novo_ativo, nova_classe, novo_patrimonio, copia)}
+
+    return {"ver_painel": ver_painel, "variacao_de_precos": variacao_de_precos, "simular_operacao": simular_operacao}
+
+
+# ---------------------------------------------------------------------------
 # Página: Visão geral (botões principais, patrimônio, cartões e tabela por classe)
 # ---------------------------------------------------------------------------
 if pagina == "Visão geral":
@@ -709,6 +850,23 @@ elif pagina == "Preços":
 
     st.markdown("Os preços vêm do Yahoo Finance pela biblioteca yfinance (gratuita e não oficial) e podem divergir "
                "da cotação da corretora ou ter atraso.")
+
+
+# ---------------------------------------------------------------------------
+# Página: Assistente (chat com IA que lê os números do painel; a lógica fica em assistente.py)
+# ---------------------------------------------------------------------------
+elif pagina == "Assistente":
+    aviso_origem()
+    if assistente is None:
+        st.info("O assistente não está disponível nesta versão do app. O resto do app funciona normalmente.")
+    elif erro_calculo:
+        st.error(f"Não consegui calcular os valores: {erro_calculo}")
+    elif not calculo_ok:
+        st.info(AVISO_SEM_CALCULO)
+    else:
+        contexto_ia = assistente.montar_contexto(por_ativo, por_classe, patrimonio, dolar,
+                                                 st.session_state.get("origem", "exemplo"), com_tabelas=False)
+        assistente.mostrar_pagina(contexto_ia, montar_ferramentas())
 
 
 # ---------------------------------------------------------------------------
